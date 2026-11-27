@@ -1,0 +1,18 @@
+# 直接依赖 /hs/order/orderAnalyze 的业务员/订单指标
+# 用 --with-dependents 重算时会自动带上 STF-17/18/26~30/36/37/49/50、KPI-18-1/2/3
+marketing_person_order_intake_untaxed
+marketing_person_goods_shipment_untaxed
+marketing_person_design_service_income
+marketing_person_goods_shipment_qty
+marketing_person_order_push_untaxed
+marketing_person_order_push_period
+marketing_person_sample_order_intake_untaxed
+marketing_person_batch_order_intake_untaxed
+marketing_person_new_customer_intake_untaxed
+marketing_person_old_customer_intake_untaxed
+marketing_person_old_customer_order_count
+marketing_person_order_count
+marketing_person_unship_order_inventory
+marketing_domestic_order_count
+marketing_export_order_count
+marketing_retail_order_count

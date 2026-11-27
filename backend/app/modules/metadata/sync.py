@@ -6,6 +6,7 @@ import re
 from datetime import UTC, date, datetime, timedelta
 
 from apscheduler.triggers.base import BaseTrigger
+from sqlalchemy import delete
 
 from app.core.ap_scheduler import scheduler
 from app.core.database import async_db_session
@@ -22,6 +23,14 @@ from app.modules.erp.kingdee.service import KingdeeService
 from .model import MetaSyncJobModel, MetaSyncRunModel, SourceObjectModel, SourceSystemModel
 
 META_SYNC_JOB_PREFIX = "meta_sync:"
+
+# 订单分析接口按「月」返回整月全量；这三类每次同步只保留最新批次，
+# 避免同月多次同步把已删除订单继续留在合并结果里，也避免 rows_json 无限膨胀。
+ORDER_ANALYZE_OBJECT_CODES = {
+    "/hs/order/orderAnalyze?type=1",
+    "/hs/order/orderAnalyze?type=2",
+    "/hs/order/orderAnalyze?type=3",
+}
 
 # 金蝶报表是分页返回的：单次请求只会返回 Limit 行，必须用 StartRow 翻页取全量。
 # 历史上只取第一页（Limit=2000），导致科目余额表的 5xxx/6xxx 科目整段丢失。
@@ -549,7 +558,11 @@ def extract_payload_rows(payload: dict) -> list:
     return []
 
 
-async def execute_meta_sync_job(job_id: int, period_value: str | None = None) -> None:
+async def execute_meta_sync_job(
+    job_id: int,
+    period_value: str | None = None,
+    replace_period: bool | None = None,
+) -> int | None:
     """执行一次元数据同步任务，并把运行日志和原始返回落库。
 
     参数:
@@ -557,19 +570,25 @@ async def execute_meta_sync_job(job_id: int, period_value: str | None = None) ->
     - period_value (str | None): 取数期间（``YYYY`` / ``YYYY-MM`` / ``YYYY-MM-DD``）。
       缺省按当前时间渲染模板；指定后 ``{{year}}``/``{{month}}`` 等变量会按该期间渲染，
       用于历史期间回补，批次也会记录该期间。
+    - replace_period (bool | None): 成功后是否删除同任务同期间的其它批次。
+      缺省 ``None`` 时，orderAnalyze 三类订单接口自动开启（全量覆盖）；
+      其它来源保持追加/合并，避免误删发货、退款等子单明细。
+
+    返回新批次 ID；任务停用或失败时返回 ``None``。
     """
     batch_id = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+    run_period = period_value or datetime.now().strftime("%Y-%m")
     run_id: int | None = None
     run_now = resolve_period_datetime(period_value)
     try:
         async with async_db_session() as db, db.begin():
             job = await db.get(MetaSyncJobModel, job_id)
             if job is None or job.status == 1:
-                return
+                return None
             run = MetaSyncRunModel(
                 job_id=job_id,
                 batch_id=batch_id,
-                period_value=period_value or datetime.now().strftime("%Y-%m"),
+                period_value=run_period,
                 status="running",
                 started_at=datetime.now(UTC),
             )
@@ -578,6 +597,11 @@ async def execute_meta_sync_job(job_id: int, period_value: str | None = None) ->
             run_id = run.id
             source_object = await db.get(SourceObjectModel, job.source_object_id)
             source_system = await db.get(SourceSystemModel, job.source_system_id)
+            if replace_period is None:
+                replace_period = bool(
+                    source_object is not None
+                    and source_object.code in ORDER_ANALYZE_OBJECT_CODES
+                )
             variables = merge_variables(source_object.variables if source_object else None, job.variables)
             request_params = render_request_params(job.request_params or {}, job.org_code, variables, now=run_now)
 
@@ -595,7 +619,28 @@ async def execute_meta_sync_job(job_id: int, period_value: str | None = None) ->
                 run.row_count = row_count
                 run.rows_json = report
                 run.finished_at = datetime.now(UTC)
+        if replace_period and row_count > 0:
+            async with async_db_session() as db, db.begin():
+                result = await db.execute(
+                    delete(MetaSyncRunModel).where(
+                        MetaSyncRunModel.job_id == job_id,
+                        MetaSyncRunModel.period_value == run_period,
+                        MetaSyncRunModel.id != run_id,
+                    )
+                )
+                deleted = int(result.rowcount or 0)
+            if deleted:
+                logger.info(
+                    f"元数据同步任务 {job_id} 期间 {run_period} 全量覆盖，"
+                    f"清理旧批次 {deleted} 条"
+                )
+        elif replace_period:
+            logger.warning(
+                f"元数据同步任务 {job_id} 期间 {run_period} 返回 0 行，"
+                "为避免误删，保留旧批次"
+            )
         logger.info(f"元数据同步任务 {job_id} 执行成功，批次 {batch_id}，行数 {row_count}")
+        return run_id
     except Exception as e:
         logger.exception(f"元数据同步任务 {job_id} 执行失败")
         if run_id is not None:
@@ -610,3 +655,4 @@ async def execute_meta_sync_job(job_id: int, period_value: str | None = None) ->
                         run.finished_at = datetime.now(UTC)
             except Exception:  # noqa: BLE001 - 回写失败只记日志，不再向上抛
                 logger.exception(f"元数据同步任务 {job_id} 失败状态回写失败（数据库不可用）")
+        return None
