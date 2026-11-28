@@ -32,6 +32,20 @@ ORDER_ANALYZE_OBJECT_CODES = {
     "/hs/order/orderAnalyze?type=3",
 }
 
+# 按「月」返回整月全量明细、没有增量水位的其它接口。同步成功后只保留最新批次，
+# 避免同月多次同步把旧明细留在库里；返回 0 行时仍保留旧批次，防止上游抖动误删。
+FULL_REPLACE_OBJECT_CODES = {
+    *ORDER_ANALYZE_OBJECT_CODES,
+    "/hs/getpiliangchuhuo",
+    "/hs/getdayangchuhuo",
+}
+
+
+def should_replace_period(source_object_code: str | None) -> bool:
+    """该来源对象同步成功后是否删除同任务同期间的旧批次。"""
+    return bool(source_object_code and source_object_code in FULL_REPLACE_OBJECT_CODES)
+
+
 # 金蝶报表是分页返回的：单次请求只会返回 Limit 行，必须用 StartRow 翻页取全量。
 # 历史上只取第一页（Limit=2000），导致科目余额表的 5xxx/6xxx 科目整段丢失。
 SYNC_PAGE_SIZE = 2000
@@ -571,8 +585,8 @@ async def execute_meta_sync_job(
       缺省按当前时间渲染模板；指定后 ``{{year}}``/``{{month}}`` 等变量会按该期间渲染，
       用于历史期间回补，批次也会记录该期间。
     - replace_period (bool | None): 成功后是否删除同任务同期间的其它批次。
-      缺省 ``None`` 时，orderAnalyze 三类订单接口自动开启（全量覆盖）；
-      其它来源保持追加/合并，避免误删发货、退款等子单明细。
+      缺省 ``None`` 时，orderAnalyze 三类订单接口、CRM 批量/打样出货接口
+      自动开启（全量覆盖）；其它来源保持追加/合并，避免误删发货、退款等子单明细。
 
     返回新批次 ID；任务停用或失败时返回 ``None``。
     """
@@ -598,9 +612,8 @@ async def execute_meta_sync_job(
             source_object = await db.get(SourceObjectModel, job.source_object_id)
             source_system = await db.get(SourceSystemModel, job.source_system_id)
             if replace_period is None:
-                replace_period = bool(
-                    source_object is not None
-                    and source_object.code in ORDER_ANALYZE_OBJECT_CODES
+                replace_period = should_replace_period(
+                    source_object.code if source_object is not None else None
                 )
             variables = merge_variables(source_object.variables if source_object else None, job.variables)
             request_params = render_request_params(job.request_params or {}, job.org_code, variables, now=run_now)
