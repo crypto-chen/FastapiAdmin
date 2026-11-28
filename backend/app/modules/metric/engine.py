@@ -677,6 +677,9 @@ def extract_api_scalar(payload: dict, config: dict) -> dict:
     - ``numerator_field`` / ``denominator_field``：配置后按比率取值（分子 ÷ 分母），
       用于「报价成功率」这类需要两个计数的指标；分母为 0 时取 0，避免除零。
     - ``ratio_scale``：比率放大倍数，默认 1；比率类指标传 100 即输出百分数。
+    - ``list_field`` / ``list_sum_field``：接口由单值改为明细列表时的兜底。
+      ``data_field`` 取不到值时，读取 ``list_field``（默认 ``data.list``）并按
+      ``list_sum_field``（默认 ``account``）逐行求和。
 
     返回结构与 :func:`extract_account_balance` 对齐：``total`` 合计值、
     ``departments``（单值接口无维度，恒为空）、``matched_rows`` 命中标记。
@@ -690,6 +693,22 @@ def extract_api_scalar(payload: dict, config: dict) -> dict:
         total = (numerator / denominator * scale) if denominator else 0.0
         return {"total": round(total, 4), "departments": {}, "matched_rows": 0 if not denominator else 1}
     raw = _dig(payload, data_field)
+    if raw is None:
+        # 兼容接口改版：原 ``data.<scalar>`` 改为 ``data.list:[{..., account}]``。
+        # 取不到旧字段时按明细行求和，避免整段指标被静默写成 0。
+        list_field = str(config.get("list_field") or "data.list")
+        list_rows = _dig(payload, list_field)
+        if isinstance(list_rows, list):
+            sum_field = str(config.get("list_sum_field") or "account")
+            raw = sum(
+                _parse_amount(row.get(sum_field))
+                for row in list_rows
+                if isinstance(row, dict)
+            )
+            logger.warning(
+                f"接口字段 {data_field} 缺失，回退按 {list_field}[].{sum_field} 求和"
+                f"（{len(list_rows)} 行）"
+            )
     value_scale = float(config.get("value_scale") or 1)
     return {
         "total": round(_parse_amount(raw) * value_scale, 4),
